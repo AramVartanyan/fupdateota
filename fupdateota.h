@@ -36,10 +36,22 @@ extern fupdateota_status_t otaUpdateStatus;
 
 /** Initiate FW OTA update
  *
- * @return 0 at fail
+ * With the "not during HomeKit pairing" guard (CONFIG_FUPDATEOTA_HAP_NOT_DURING_PAIRING) it does
+ * not start while a HomeKit pairing runs or within 60 s after a new pairing, and a pairing that
+ * starts during the download holds FW_UPG_STATUS_SUCCESS until it is over. No newer firmware on
+ * the server: the status goes back to FW_UPG_STATUS_IDLE (not FAIL).
+ *
+ * @return 0 at fail (or not started: not paired / a pairing runs)
  * @return 1 success start
  */
 bool otaUpdate(void);
+
+/** Optional, call once early (after the default event loop exists, before HomeKit starts):
+ * with esp-homekit-sdk and the "not during HomeKit pairing" guard, the HomeKit events are
+ * followed from this moment - otherwise from the first otaUpdate(), which could miss a pairing
+ * that had already started. Not needed with the Apple HomeKit ADK (ADKIsPairingInProgress()) or
+ * without HomeKit; a no-op on the ESP8266. */
+void otaInit(void);
 
 /** Progress-indication events emitted during the boot-time update.
  *
