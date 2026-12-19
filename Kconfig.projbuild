@@ -27,15 +27,38 @@ menu "Firmware update"
         help
             This allows you to skip the firmware version check.
 
-    config FUPDATEOTA_HAP_PAIRED_ONLY
-        bool "Update only when paired with HomeKit (esp-homekit-sdk)"
-        default y
+    choice FUPDATEOTA_HAP_GUARD
+        prompt "HomeKit guard"
+        default FUPDATEOTA_HAP_PAIRED_ONLY if IDF_TARGET_ESP8266
+        default FUPDATEOTA_HAP_NOT_DURING_PAIRING
         help
-            otaUpdate() does nothing while the HomeKit accessory is not paired, so the initial
-            pairing window is never disturbed (a manual trigger can only come from a paired
-            controller anyway). Works with esp-homekit-sdk in the project; without it the check
-            is skipped by itself (nothing else to change). Turn it off to update also an
-            unpaired HomeKit accessory.
+            How the update keeps out of the way of HomeKit. Without HomeKit in the project
+            there is nothing to guard and the update runs in every choice.
+
+        config FUPDATEOTA_HAP_NOT_DURING_PAIRING
+            bool "Not during a HomeKit pairing"
+            depends on !IDF_TARGET_ESP8266
+            help
+                otaUpdate() does not start while a HomeKit pairing runs or within 60 s after
+                a new pairing (the Home app still sets the accessory up); a pairing that starts
+                during the download holds the SUCCESS status - the application restarts on it -
+                until it is over. The device updates whether it is paired or not.
+                esp-homekit-sdk: its HAP_EVENT events (call otaInit() early); Apple HomeKit ADK:
+                the application's bool ADKIsPairingInProgress(void). Both found through weak
+                references - no HomeKit requirement.
+
+        config FUPDATEOTA_HAP_PAIRED_ONLY
+            bool "Only when paired with HomeKit (esp-homekit-sdk)"
+            help
+                otaUpdate() does nothing while the HomeKit accessory is not paired (the
+                behaviour until 2026-12; the only HomeKit guard on the ESP8266). An accessory
+                used without the Home app is never updated.
+
+        config FUPDATEOTA_HAP_NONE
+            bool "None"
+            help
+                The update runs whatever HomeKit does.
+    endchoice
 
     config OTA_RECV_TIMEOUT
         int "OTA Receive Timeout"

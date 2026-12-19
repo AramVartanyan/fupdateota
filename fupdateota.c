@@ -34,6 +34,21 @@
 
    The public API (otaUpdate / otaUpdateStatus / otaBootCheck) is identical
    on both chips (otaBootCheck is a no-op on ESP32).
+
+   HomeKit guard (menu "Firmware update"):
+     - "not during HomeKit pairing" (default, ESP32): otaUpdate() does not
+       start while a pairing runs or within 60 s after a new pairing (the
+       Home app still sets the accessory up); a pairing that starts during
+       the download holds the SUCCESS status (the application restarts on it)
+       until it is over. The device updates whether it is paired or not.
+       esp-homekit-sdk: its HAP_EVENT events, followed from otaInit() (or the
+       first otaUpdate()); Apple HomeKit ADK: the application's
+       ADKIsPairingInProgress(). Both through weak references: no HomeKit
+       requirement, without HomeKit there is nothing to guard.
+     - "paired only" (the behaviour until 2026-12, the only one on the
+       ESP8266): otaUpdate() does nothing while the accessory is not paired
+       (esp-homekit-sdk).
+     - none.
 */
 #include <stdio.h>
 #include <string.h>
@@ -48,6 +63,18 @@
 /* esp-homekit-sdk (hap.h), as a weak reference: resolved when the project has HomeKit, NULL
  * otherwise - the component needs no esp_hap_core requirement and works in any project. */
 extern int hap_get_paired_controller_count(void) __attribute__((weak));
+#endif
+#ifdef CONFIG_FUPDATEOTA_HAP_NOT_DURING_PAIRING
+#include <esp_event.h>
+/* esp-homekit-sdk (hap.h): the event base and the ids used here (hap_event_t), as a weak
+ * reference to the base - NULL without esp-homekit-sdk. */
+extern esp_event_base_t const HAP_EVENT __attribute__((weak));
+#define FUPDATEOTA_HAP_EVENT_CTRL_PAIRED      1   /* HAP_EVENT_CTRL_PAIRED */
+#define FUPDATEOTA_HAP_EVENT_PAIRING_STARTED  5   /* HAP_EVENT_PAIRING_STARTED */
+#define FUPDATEOTA_HAP_EVENT_PAIRING_ABORTED  6   /* HAP_EVENT_PAIRING_ABORTED */
+/* Apple HomeKit ADK: the application tells whether a pairing runs (or a new one ended less than
+ * 60 s ago), as a weak reference - NULL without it. */
+extern bool ADKIsPairingInProgress(void) __attribute__((weak));
 #endif
 
 #include "fupdateota.h"
@@ -96,6 +123,75 @@ static void otaIndicate(fupdateota_indication_t event)
     if (sIndicationHandler) {
         sIndicationHandler(event);
     }
+}
+
+#ifndef ESP_ERR_INVALID_VERSION
+#define ESP_ERR_INVALID_VERSION 0x10A   /* esp_err.h of ESP-IDF 5; not in every SDK */
+#endif
+
+#ifdef CONFIG_FUPDATEOTA_HAP_NOT_DURING_PAIRING
+/* ------------------------------------------------- HomeKit pairing guard */
+
+#define PAIRING_SETTLE_MS     (60 * 1000)        /* after a new pairing: the Home app sets it up */
+#define PAIRING_STALE_MS      (5 * 60 * 1000)    /* a pairing without an end counts as over after this */
+
+static volatile bool sPairingActive;              /* esp-homekit-sdk: PAIRING_STARTED seen */
+static volatile TickType_t sPairingSince;
+static volatile bool sPairedRecently;             /* esp-homekit-sdk: CTRL_PAIRED seen ... */
+static volatile TickType_t sPairedAt;             /* ... at this tick */
+static bool sHapEventsFollowed;
+
+static void hapEventHandler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)data;
+    if (id == FUPDATEOTA_HAP_EVENT_PAIRING_STARTED) {
+        sPairingSince = xTaskGetTickCount();
+        sPairingActive = true;
+    } else if (id == FUPDATEOTA_HAP_EVENT_PAIRING_ABORTED) {
+        sPairingActive = false;
+    } else if (id == FUPDATEOTA_HAP_EVENT_CTRL_PAIRED) {
+        sPairedAt = xTaskGetTickCount();
+        sPairedRecently = true;
+        sPairingActive = false;
+    }
+}
+
+static void hapEventsFollow(void)
+{
+    if (sHapEventsFollowed || &HAP_EVENT == NULL) {
+        return;
+    }
+    esp_err_t err = esp_event_handler_register(HAP_EVENT, ESP_EVENT_ANY_ID, hapEventHandler, NULL);
+    if (err == ESP_OK) {
+        sHapEventsFollowed = true;
+    } else {
+        ESP_LOGW(TAG, "HomeKit events not followed (%s)", esp_err_to_name(err));
+    }
+}
+
+/* A HomeKit pairing runs, or a new one ended less than PAIRING_SETTLE_MS ago. */
+static bool pairingBusy(void)
+{
+    if (ADKIsPairingInProgress) {
+        return ADKIsPairingInProgress();
+    }
+    if (&HAP_EVENT == NULL) {
+        return false;                            /* no HomeKit: nothing to guard */
+    }
+    hapEventsFollow();
+    TickType_t now = xTaskGetTickCount();
+    if (sPairingActive && now - sPairingSince < pdMS_TO_TICKS(PAIRING_STALE_MS)) {
+        return true;
+    }
+    return sPairedRecently && now - sPairedAt < pdMS_TO_TICKS(PAIRING_SETTLE_MS);
+}
+#endif /* CONFIG_FUPDATEOTA_HAP_NOT_DURING_PAIRING */
+
+void otaInit(void)
+{
+#ifdef CONFIG_FUPDATEOTA_HAP_NOT_DURING_PAIRING
+    hapEventsFollow();
+#endif
 }
 
 static esp_err_t ValidateImageHeader(esp_app_desc_t *new_app_info)
@@ -147,9 +243,9 @@ static esp_err_t ValidateImageHeader(esp_app_desc_t *new_app_info)
         }
     }
     // If we get here, the version isn't newer
-    ESP_LOGE(TAG, "Version up-to-date: Current %s >= New %s",
+    ESP_LOGI(TAG, "No newer firmware: running %s, on the server %s",
              running_app_info.version, new_app_info->version);
-    return ESP_FAIL;
+    return ESP_ERR_INVALID_VERSION;
 #else
     return ESP_OK;
 #endif //CONFIG_SKIP_VERSION_CHECK
@@ -607,12 +703,21 @@ void otaTask(void *pvParameter)
     err = esp_https_ota_get_img_desc(https_ota_handle, &app_desc);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_https_ota_read_img_desc failed");
-        goto ota_end;
+        esp_https_ota_abort(https_ota_handle);   /* as in the ESP-IDF 5.5 examples */
+        goto ota_fail;
     }
     err = ValidateImageHeader(&app_desc);
+    if (err == ESP_ERR_INVALID_VERSION) {
+        /* nothing newer: not a failure */
+        esp_https_ota_abort(https_ota_handle);
+        otaUpdateStatus = FW_UPG_STATUS_IDLE;
+        vTaskDelete(NULL);
+        return;
+    }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "image header verification failed");
-        goto ota_end;
+        esp_https_ota_abort(https_ota_handle);
+        goto ota_fail;
     }
 
     while (1) {
@@ -629,14 +734,22 @@ void otaTask(void *pvParameter)
     if (err != ESP_OK || !esp_https_ota_is_complete_data_received(https_ota_handle)) {
         // the OTA image was not completely received and user can customise the response to this situation.
         ESP_LOGE(TAG, "Firmware download incomplete or failed.");
+        esp_https_ota_abort(https_ota_handle);  /* frees the connection, the partition is not activated */
         goto ota_fail;
     }
 
-ota_end:
-    if (https_ota_handle) {
-        ota_finish_err = esp_https_ota_finish(https_ota_handle);
-    }
+    ota_finish_err = esp_https_ota_finish(https_ota_handle);
     if ((err == ESP_OK) && (ota_finish_err == ESP_OK)) {
+#ifdef CONFIG_FUPDATEOTA_HAP_NOT_DURING_PAIRING
+        /* the new firmware is in place; the restart (the application's, on SUCCESS) waits for a
+         * HomeKit pairing that started meanwhile */
+        if (pairingBusy()) {
+            ESP_LOGI(TAG, "Firmware written; waiting for the HomeKit pairing to end");
+            while (pairingBusy()) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+            }
+        }
+#endif
         otaUpdateStatus = FW_UPG_STATUS_SUCCESS;
         ESP_LOGI(TAG, "ESP_HTTPS_OTA upgrade successful. Rebooting ...");
         //Restart the accessory from the main code
@@ -670,6 +783,12 @@ bool otaUpdate(void)
 #ifdef CONFIG_FUPDATEOTA_HAP_PAIRED_ONLY
     if (hap_get_paired_controller_count && hap_get_paired_controller_count() == 0) {
         ESP_LOGW(TAG, "Accessory is not paired yet - skipping OTA");
+        return false;
+    }
+#endif
+#ifdef CONFIG_FUPDATEOTA_HAP_NOT_DURING_PAIRING
+    if (pairingBusy()) {
+        ESP_LOGI(TAG, "HomeKit pairing in progress - OTA later");
         return false;
     }
 #endif
