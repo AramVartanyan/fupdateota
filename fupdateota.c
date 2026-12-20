@@ -118,12 +118,16 @@ void otaSetIndication(void (*handler)(fupdateota_indication_t event))
     sIndicationHandler = handler;
 }
 
+#ifdef CONFIG_IDF_TARGET_ESP8266
+/* Only the ESP8266 boot-time update reports progress; otaSetIndication() stays on both chips (the
+ * same public API), on the ESP32 it only keeps the handler. */
 static void otaIndicate(fupdateota_indication_t event)
 {
     if (sIndicationHandler) {
         sIndicationHandler(event);
     }
 }
+#endif
 
 #ifndef ESP_ERR_INVALID_VERSION
 #define ESP_ERR_INVALID_VERSION 0x10A   /* esp_err.h of ESP-IDF 5; not in every SDK */
