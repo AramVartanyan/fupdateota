@@ -40,8 +40,10 @@ extern fupdateota_status_t otaUpdateStatus;
  * not start while a HomeKit pairing runs or within 60 s after a new pairing, and a pairing that
  * starts during the download holds FW_UPG_STATUS_SUCCESS until it is over. No newer firmware on
  * the server: the status goes back to FW_UPG_STATUS_IDLE (not FAIL).
+ * On the ESP32 the status is FW_UPG_STATUS_UPGRADING as soon as it returns 1, so a status other
+ * than UPGRADING read after that means the check / the download is over.
  *
- * @return 0 at fail (or not started: not paired / a pairing runs)
+ * @return 0 at fail (or not started: not paired / a pairing runs / no memory for the task)
  * @return 1 success start
  */
 bool otaUpdate(void);

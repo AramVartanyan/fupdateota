@@ -802,7 +802,15 @@ bool otaUpdate(void)
     otaBootFlagSet(1);
     xTaskCreate(&otaRestartTask, OTA_TASK_NAME, 4096, NULL, OTA_TASK_PRIORITY, NULL);
 #else
-    xTaskCreate(&otaTask, OTA_TASK_NAME, OTA_STACKSIZE, NULL, OTA_TASK_PRIORITY, NULL);
+    /* UPGRADING from this call on, not only once the task runs: a check that ends before the
+     * caller reads the status again (nothing newer, an error) then reads as over, not as a task
+     * that has not started yet. */
+    otaUpdateStatus = FW_UPG_STATUS_UPGRADING;
+    if (xTaskCreate(&otaTask, OTA_TASK_NAME, OTA_STACKSIZE, NULL, OTA_TASK_PRIORITY, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "OTA task not created (memory) - OTA later");
+        otaUpdateStatus = FW_UPG_STATUS_IDLE;
+        return false;
+    }
 #endif
     return true;
 }
