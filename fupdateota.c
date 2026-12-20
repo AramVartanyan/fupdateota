@@ -118,12 +118,16 @@ void otaSetIndication(void (*handler)(fupdateota_indication_t event))
     sIndicationHandler = handler;
 }
 
+#ifdef CONFIG_IDF_TARGET_ESP8266
+/* Only the ESP8266 boot-time update reports progress; otaSetIndication() stays on both chips (the
+ * same public API), on the ESP32 it only keeps the handler. */
 static void otaIndicate(fupdateota_indication_t event)
 {
     if (sIndicationHandler) {
         sIndicationHandler(event);
     }
 }
+#endif
 
 #ifndef ESP_ERR_INVALID_VERSION
 #define ESP_ERR_INVALID_VERSION 0x10A   /* esp_err.h of ESP-IDF 5; not in every SDK */
@@ -798,7 +802,15 @@ bool otaUpdate(void)
     otaBootFlagSet(1);
     xTaskCreate(&otaRestartTask, OTA_TASK_NAME, 4096, NULL, OTA_TASK_PRIORITY, NULL);
 #else
-    xTaskCreate(&otaTask, OTA_TASK_NAME, OTA_STACKSIZE, NULL, OTA_TASK_PRIORITY, NULL);
+    /* UPGRADING from this call on, not only once the task runs: a check that ends before the
+     * caller reads the status again (nothing newer, an error) then reads as over, not as a task
+     * that has not started yet. */
+    otaUpdateStatus = FW_UPG_STATUS_UPGRADING;
+    if (xTaskCreate(&otaTask, OTA_TASK_NAME, OTA_STACKSIZE, NULL, OTA_TASK_PRIORITY, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "OTA task not created (memory) - OTA later");
+        otaUpdateStatus = FW_UPG_STATUS_IDLE;
+        return false;
+    }
 #endif
     return true;
 }
