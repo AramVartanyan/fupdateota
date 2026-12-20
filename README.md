@@ -36,6 +36,9 @@ the default.
 
 ## Status
 
+- After `otaUpdate()` returns `true` (ESP32): `FW_UPG_STATUS_UPGRADING` at once, so any other status
+  read later means the check / the download is over (until 2026-12 it was set only when the task
+  ran, and a quick check could end before a caller ever saw it).
 - No newer firmware on the server: an information line (`No newer firmware: running …, on the
   server …`), the status goes back to `FW_UPG_STATUS_IDLE` (until 2026-12: an error and
   `FW_UPG_STATUS_FAIL` for 5 s).
